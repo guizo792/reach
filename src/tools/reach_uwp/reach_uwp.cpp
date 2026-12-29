@@ -104,6 +104,8 @@ static const int32_t REACH_UWP_ACTIVATION_GET_CONTEXT = 7;
 static const int32_t REACH_UWP_CONTEXT_GET_ID = 6;
 static const int32_t REACH_UWP_CONTEXT_GET_WINDOW = 7;
 static const int32_t REACH_UWP_CONTEXT_SET_VISIBLE = 14;
+static const size_t REACH_UWP_CONTEXT_PRELOAD_OFFSET = 0xc0;
+static const uint64_t REACH_UWP_PRELOAD_TIMEOUT = 160000000;
 static const int32_t REACH_UWP_MODEL_CLOSE_REQUESTED_ASYNC = 6;
 static const int32_t REACH_UWP_MODEL_BEGIN_BOUNDS = 7;
 static const int32_t REACH_UWP_MODEL_SET_ADJACENT_LEFT = 8;
@@ -275,6 +277,8 @@ static std::set<std::wstring> reach_uwp_refused_services;
 static IPackageDebugSettings *reach_uwp_packages = nullptr;
 static std::set<DWORD> reach_uwp_ending_processes;
 static std::atomic<int32_t> reach_uwp_waiting_launches{0};
+static std::set<UINT32> reach_uwp_activated;
+static std::map<UINT32, HWND> reach_uwp_preloaded;
 
 static void reach_uwp_log(int32_t error, const char *format, ...)
 {
@@ -432,6 +436,22 @@ struct reach_uwp_app_handler : reach_uwp_receiver
     UINT message;
 };
 
+static int32_t reach_uwp_is_preload(const void *context)
+{
+    struct
+    {
+        uint64_t preload;
+        uint64_t timeout;
+    } state = {};
+    SIZE_T size = 0;
+    return ReadProcessMemory(GetCurrentProcess(),
+                             static_cast<const unsigned char *>(context) +
+                                 REACH_UWP_CONTEXT_PRELOAD_OFFSET,
+                             &state, sizeof(state), &size) &&
+           size == sizeof(state) && state.timeout == REACH_UWP_PRELOAD_TIMEOUT &&
+           (state.preload & 0xff) == 1;
+}
+
 struct reach_uwp_activation_handler : reach_uwp_receiver
 {
     reach_uwp_activation_handler() : reach_uwp_receiver(REACH_UWP_ACTIVATION_HANDLER)
@@ -442,16 +462,18 @@ struct reach_uwp_activation_handler : reach_uwp_receiver
     {
         void *context = nullptr;
         UINT32 id = 0;
+        int32_t preload = 0;
         HRESULT result = reach_uwp_call(request, REACH_UWP_ACTIVATION_GET_CONTEXT, &context);
         if (SUCCEEDED(result) && context != nullptr)
         {
             result = reach_uwp_call(context, REACH_UWP_CONTEXT_GET_ID, &id);
+            preload = reach_uwp_is_preload(context);
         }
         reach_uwp_release(&context);
         if (SUCCEEDED(reach_uwp_check("activation request", result)))
         {
             ++reach_uwp_waiting_launches;
-            reach_uwp_post(REACH_UWP_MESSAGE_APP_ACTIVATED, id, 0);
+            reach_uwp_post(REACH_UWP_MESSAGE_APP_ACTIVATED, id, preload);
         }
         return S_OK;
     }
@@ -2216,9 +2238,22 @@ static HRESULT reach_uwp_prepare_frame(reach_uwp_app *app)
     return result;
 }
 
+static int32_t reach_uwp_is_preloaded(HWND window)
+{
+    for (const auto &entry : reach_uwp_preloaded)
+    {
+        if (entry.second == window)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static BOOL CALLBACK reach_uwp_find_loose_window(HWND window, LPARAM windows)
 {
-    if (IsWindowVisible(window) && reach_uwp_apps.count(window) == 0 && reach_uwp_is_app(window))
+    if (IsWindowVisible(window) && reach_uwp_apps.count(window) == 0 &&
+        !reach_uwp_is_preloaded(window) && reach_uwp_is_app(window))
     {
         reinterpret_cast<std::vector<HWND> *>(windows)->push_back(window);
     }
@@ -2398,8 +2433,31 @@ static void reach_uwp_on_window_show(HWND window)
     }
 }
 
-static void reach_uwp_on_app(UINT32 id, int32_t activated)
+static void reach_uwp_keep_hidden(UINT32 id, HWND window)
 {
+    if (reach_uwp_preloaded[id] == window)
+    {
+        return;
+    }
+    reach_uwp_preloaded[id] = window;
+    wchar_t name[APPLICATION_USER_MODEL_ID_MAX_LENGTH] = L"unknown";
+    (void)reach_uwp_application_id(window, name);
+    reach_uwp_log(0, "app preloaded by windows kept hidden id=%ls", name);
+    (void)reach_uwp_check("preload cloak",
+                          reach_uwp_ask_reach(REACH_UWP_HOST_COMMAND_CLOAK, window, 1));
+}
+
+static void reach_uwp_on_app(UINT32 id, int32_t activated, int32_t preload)
+{
+    if (activated)
+    {
+        const bool first = reach_uwp_activated.insert(id).second;
+        reach_uwp_preloaded.erase(id);
+        if (first && preload)
+        {
+            reach_uwp_preloaded[id] = nullptr;
+        }
+    }
     void *context = nullptr;
     INT64 value = 0;
     HRESULT result = reach_uwp_call(reach_uwp_manager, REACH_UWP_MANAGER_GET_CONTEXT, id, &context);
@@ -2433,6 +2491,12 @@ static void reach_uwp_on_app(UINT32 id, int32_t activated)
         reach_uwp_release(&context);
         return;
     }
+    if (reach_uwp_preloaded.count(id) != 0)
+    {
+        reach_uwp_release(&context);
+        reach_uwp_keep_hidden(id, window);
+        return;
+    }
     reach_uwp_app app = {};
     app.id = id;
     app.window = window;
@@ -2447,6 +2511,8 @@ static void reach_uwp_on_app(UINT32 id, int32_t activated)
 
 static void reach_uwp_on_app_removed(UINT32 id)
 {
+    reach_uwp_activated.erase(id);
+    reach_uwp_preloaded.erase(id);
     for (auto entry = reach_uwp_apps.begin(); entry != reach_uwp_apps.end(); ++entry)
     {
         if (entry->second.context != nullptr && entry->second.id == id)
@@ -2659,7 +2725,8 @@ static void reach_uwp_dispatch(const MSG *message)
         message->message == REACH_UWP_MESSAGE_APP_ACTIVATED)
     {
         reach_uwp_on_app((UINT32)message->wParam,
-                         message->message == REACH_UWP_MESSAGE_APP_ACTIVATED);
+                         message->message == REACH_UWP_MESSAGE_APP_ACTIVATED,
+                         (int32_t)message->lParam);
         if (message->message == REACH_UWP_MESSAGE_APP_ACTIVATED)
         {
             --reach_uwp_waiting_launches;
