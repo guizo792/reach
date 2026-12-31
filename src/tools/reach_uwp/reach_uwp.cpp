@@ -279,6 +279,7 @@ static std::set<DWORD> reach_uwp_ending_processes;
 static std::atomic<int32_t> reach_uwp_waiting_launches{0};
 static std::set<UINT32> reach_uwp_activated;
 static std::map<UINT32, HWND> reach_uwp_preloaded;
+static std::map<HWND, DWORD> reach_uwp_leftovers;
 
 static void reach_uwp_log(int32_t error, const char *format, ...)
 {
@@ -2250,6 +2251,12 @@ static int32_t reach_uwp_is_preloaded(HWND window)
     return 0;
 }
 
+static int32_t reach_uwp_is_leftover(HWND window)
+{
+    const auto entry = reach_uwp_leftovers.find(window);
+    return entry != reach_uwp_leftovers.end() && entry->second == reach_uwp_process(window);
+}
+
 static BOOL CALLBACK reach_uwp_find_loose_window(HWND window, LPARAM windows)
 {
     if (IsWindowVisible(window) && reach_uwp_apps.count(window) == 0 &&
@@ -2283,6 +2290,7 @@ static void reach_uwp_clean_up_leftovers(void)
             {
                 if (reach_uwp_is_app(window))
                 {
+                    reach_uwp_leftovers[window] = reach_uwp_process(window);
                     closed.insert(reach_uwp_process(window));
                 }
                 reach_uwp_hide_window(window);
@@ -2296,6 +2304,7 @@ static void reach_uwp_clean_up_leftovers(void)
     (void)EnumWindows(reach_uwp_find_loose_window, reinterpret_cast<LPARAM>(&loose));
     for (const HWND window : loose)
     {
+        reach_uwp_leftovers[window] = reach_uwp_process(window);
         closed.insert(reach_uwp_process(window));
         reach_uwp_hide_window(window);
     }
@@ -2382,6 +2391,20 @@ static int32_t reach_uwp_add(reach_uwp_app *app)
     return 1;
 }
 
+static void reach_uwp_keep_hidden(UINT32 id, HWND window)
+{
+    if (reach_uwp_preloaded[id] == window)
+    {
+        return;
+    }
+    reach_uwp_preloaded[id] = window;
+    wchar_t name[APPLICATION_USER_MODEL_ID_MAX_LENGTH] = L"unknown";
+    (void)reach_uwp_application_id(window, name);
+    reach_uwp_log(0, "app preloaded by windows kept hidden id=%ls", name);
+    (void)reach_uwp_check("preload cloak",
+                          reach_uwp_ask_reach(REACH_UWP_HOST_COMMAND_CLOAK, window, 1));
+}
+
 static void reach_uwp_repair(void)
 {
     std::vector<HWND> loose;
@@ -2389,7 +2412,7 @@ static void reach_uwp_repair(void)
     for (const HWND window : loose)
     {
         const DWORD process_id = reach_uwp_process(window);
-        if (reach_uwp_process_is_open(process_id) ||
+        if (reach_uwp_process_is_open(process_id) || reach_uwp_is_leftover(window) ||
             reach_uwp_ending_processes.count(process_id) != 0)
         {
             reach_uwp_hide_window(window);
@@ -2400,6 +2423,13 @@ static void reach_uwp_repair(void)
         app.visible = -1;
         app.removal_hook = reach_uwp_watch_removal(window);
         reach_uwp_find_context(&app);
+        if (app.context != nullptr && reach_uwp_preloaded.count(app.id) != 0)
+        {
+            UnhookWinEvent(app.removal_hook);
+            reach_uwp_release(&app.context);
+            reach_uwp_keep_hidden(app.id, window);
+            continue;
+        }
         reach_uwp_log(0, "window without frame repaired window=%p context=%d", (void *)window,
                       app.context != nullptr);
         if (!reach_uwp_add(&app))
@@ -2433,29 +2463,17 @@ static void reach_uwp_on_window_show(HWND window)
     }
 }
 
-static void reach_uwp_keep_hidden(UINT32 id, HWND window)
-{
-    if (reach_uwp_preloaded[id] == window)
-    {
-        return;
-    }
-    reach_uwp_preloaded[id] = window;
-    wchar_t name[APPLICATION_USER_MODEL_ID_MAX_LENGTH] = L"unknown";
-    (void)reach_uwp_application_id(window, name);
-    reach_uwp_log(0, "app preloaded by windows kept hidden id=%ls", name);
-    (void)reach_uwp_check("preload cloak",
-                          reach_uwp_ask_reach(REACH_UWP_HOST_COMMAND_CLOAK, window, 1));
-}
-
 static void reach_uwp_on_app(UINT32 id, int32_t activated, int32_t preload)
 {
     if (activated)
     {
-        const bool first = reach_uwp_activated.insert(id).second;
-        reach_uwp_preloaded.erase(id);
-        if (first && preload)
+        if (reach_uwp_activated.insert(id).second && preload)
         {
-            reach_uwp_preloaded[id] = nullptr;
+            reach_uwp_preloaded.emplace(id, nullptr);
+        }
+        else
+        {
+            reach_uwp_preloaded.erase(id);
         }
     }
     void *context = nullptr;
@@ -2491,7 +2509,18 @@ static void reach_uwp_on_app(UINT32 id, int32_t activated, int32_t preload)
         reach_uwp_release(&context);
         return;
     }
-    if (reach_uwp_preloaded.count(id) != 0)
+    if (reach_uwp_is_leftover(window))
+    {
+        if (!activated)
+        {
+            reach_uwp_release(&context);
+            return;
+        }
+        reach_uwp_leftovers.erase(window);
+        reach_uwp_preloaded.erase(id);
+    }
+    if (reach_uwp_preloaded.count(id) != 0 ||
+        (reach_uwp_activated.count(id) == 0 && reach_uwp_is_preload(context)))
     {
         reach_uwp_release(&context);
         reach_uwp_keep_hidden(id, window);
